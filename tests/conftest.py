@@ -1,0 +1,26 @@
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("NEXUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("NEXUS_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
+
+    from nexus.config.settings import get_settings
+    get_settings.cache_clear()
+
+    from nexus.db import session
+    session._engine = None
+    session._session_factory = None
+
+    from nexus.core import engine as engine_mod
+    engine_mod._engine = None
+
+    yield
+
+    get_settings.cache_clear()
+    session._engine = None
+    session._session_factory = None
+    engine_mod._engine = None

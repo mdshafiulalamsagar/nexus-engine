@@ -1,0 +1,210 @@
+"""Model management + inference endpoints."""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
+
+from nexus.adapters.registry import AdapterRegistry
+from nexus.api.deps import get_adapters, get_manager, get_registry
+from nexus.common.errors import NotFoundError, ValidationFailed
+from nexus.contracts.model_contract import ModelContract
+from nexus.core.model_manager import ModelManager
+from nexus.registry.model_registry import ModelRegistry
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/models", tags=["models"])
+
+_DTYPE_MAP = {
+    "float32": np.float32,
+    "float64": np.float64,
+    "int64": np.int64,
+    "int32": np.int32,
+    "uint8": np.uint8,
+}
+
+
+class RegisterRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    artifact: str = Field(min_length=1)
+    runtime: Literal["onnx", "pytorch", "tensorflow"] = "onnx"
+    version: str = "1.0.0"
+
+
+class ModelSummary(BaseModel):
+    id: str
+    name: str
+    version: str
+    runtime: str
+    status: str
+    loaded_at: str | None = None
+    created_at: str | None = None
+
+
+class PredictRequest(BaseModel):
+    inputs: dict[str, Any]
+
+
+def _to_summary(row: Any) -> ModelSummary:
+    return ModelSummary(
+        id=row.id,
+        name=row.name,
+        version=row.version,
+        runtime=row.runtime,
+        status=row.status,
+        loaded_at=row.loaded_at.isoformat() if row.loaded_at else None,
+        created_at=row.created_at.isoformat() if row.created_at else None,
+    )
+
+
+@router.post("", status_code=201, response_model=ModelSummary)
+async def register_model(
+    body: RegisterRequest,
+    registry: ModelRegistry = Depends(get_registry),
+):
+    artifact = Path(body.artifact).expanduser().resolve()
+    if not artifact.exists():
+        raise ValidationFailed(f"artifact not found: {body.artifact}")
+    if not artifact.is_file():
+        raise ValidationFailed(f"artifact is not a file: {body.artifact}")
+    ext = artifact.suffix.lower().lstrip(".")
+    if ext != body.runtime:
+        raise ValidationFailed(
+            f"artifact extension '{ext}' does not match runtime '{body.runtime}'"
+        )
+
+    contract = ModelContract(
+        name=body.name,
+        version=body.version,
+        runtime=body.runtime,
+        artifact=str(artifact),
+    )
+    row = await registry.create(contract, artifact)
+    logger.info("model.registered", extra={"model_id": row.id, "model_name": row.name})
+    return _to_summary(row)
+
+
+@router.get("", response_model=list[ModelSummary])
+async def list_models(registry: ModelRegistry = Depends(get_registry)):
+    rows = await registry.list_all()
+    return [_to_summary(r) for r in rows]
+
+
+@router.get("/{model_id}", response_model=ModelSummary)
+async def get_model(
+    model_id: str,
+    registry: ModelRegistry = Depends(get_registry),
+):
+    row = await registry.get_by_id(model_id)
+    if row is None:
+        raise NotFoundError(f"model {model_id} not found")
+    return _to_summary(row)
+
+
+@router.post("/{model_id}/validate")
+async def validate_model(
+    model_id: str,
+    registry: ModelRegistry = Depends(get_registry),
+    adapters: AdapterRegistry = Depends(get_adapters),
+):
+    row = await registry.get_by_id(model_id)
+    if row is None:
+        raise NotFoundError(f"model {model_id} not found")
+    contract = registry.to_contract(row)
+    adapter = adapters.get(contract.runtime)
+    if adapter is None:
+        raise ValidationFailed(f"no adapter registered for runtime '{contract.runtime}'")
+    report = await adapter.validate(Path(row.artifact_path), contract)
+    return {
+        "ok": report.ok,
+        "format": report.detected_format,
+        "inputs": report.detected_inputs,
+        "outputs": report.detected_outputs,
+        "warnings": report.warnings,
+        "errors": report.errors,
+    }
+
+
+@router.post("/{model_id}/deploy")
+async def deploy_model(
+    model_id: str,
+    manager: ModelManager = Depends(get_manager),
+):
+    await manager.load(model_id)
+    return {"status": "running", "model_id": model_id}
+
+
+@router.post("/{model_id}/stop")
+async def stop_model(
+    model_id: str,
+    manager: ModelManager = Depends(get_manager),
+):
+    await manager.unload(model_id)
+    return {"status": "stopped", "model_id": model_id}
+
+
+@router.post("/{model_id}/restart")
+async def restart_model(
+    model_id: str,
+    manager: ModelManager = Depends(get_manager),
+):
+    await manager.reload(model_id)
+    return {"status": "running", "model_id": model_id}
+
+
+@router.post("/{model_id}/predict")
+async def predict(
+    model_id: str,
+    body: PredictRequest,
+    registry: ModelRegistry = Depends(get_registry),
+    manager: ModelManager = Depends(get_manager),
+):
+    row = await registry.get_by_id(model_id)
+    if row is None:
+        raise NotFoundError(f"model {model_id} not found")
+    contract = registry.to_contract(row)
+
+    np_inputs: dict[str, np.ndarray] = {}
+    for name, data in body.inputs.items():
+        spec = next((s for s in contract.inputs if s.name == name), None)
+        dtype_str = spec.dtype if spec else "float32"
+        try:
+            np_inputs[name] = np.asarray(data, dtype=_DTYPE_MAP[dtype_str])
+        except Exception as e:
+            raise ValidationFailed(f"invalid input '{name}': {e}") from e
+
+    t0 = time.perf_counter()
+    outputs = await manager.predict(model_id, np_inputs)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    return {
+        "request_id": f"req_{uuid.uuid4().hex[:16]}",
+        "model_id": model_id,
+        "status": "success",
+        "output": {k: v.tolist() for k, v in outputs.items()},
+        "metadata": {
+            "inference_time_ms": round(elapsed_ms, 2),
+            "model_version": row.version,
+        },
+    }
+
+
+@router.delete("/{model_id}")
+async def delete_model(
+    model_id: str,
+    registry: ModelRegistry = Depends(get_registry),
+    manager: ModelManager = Depends(get_manager),
+):
+    await manager.unload(model_id)
+    ok = await registry.delete(model_id)
+    if not ok:
+        raise NotFoundError(f"model {model_id} not found")
+    return {"deleted": True, "model_id": model_id}
