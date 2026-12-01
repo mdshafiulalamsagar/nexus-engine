@@ -15,7 +15,9 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def client():
+    from tests.conftest import TEST_ADMIN_KEY
     with TestClient(create_app()) as c:
+        c.headers["Authorization"] = f"Bearer {TEST_ADMIN_KEY}"
         yield c
 
 

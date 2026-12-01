@@ -1,6 +1,9 @@
 import logging
+import sys
 from contextlib import asynccontextmanager
 from enum import Enum
+
+from sqlalchemy import select
 
 from nexus.common.logging import configure_logging
 from nexus.config.settings import get_settings
@@ -32,8 +35,53 @@ class NexusEngine:
         self._settings.ensure_dirs()
         logger.info("engine.starting", extra={"profile": self._settings.profile})
         await init_db()
+        await self._bootstrap_admin_key()
         self._state = EngineState.READY
         logger.info("engine.ready")
+
+    async def _bootstrap_admin_key(self) -> None:
+        from nexus.db.models.api_key import ApiKey
+        from nexus.db.session import session_scope
+        from nexus.security.keys import generate_api_key, hash_secret, split_api_key
+
+        async with session_scope() as s:
+            existing = (
+                await s.execute(select(ApiKey).limit(1))
+            ).scalar_one_or_none()
+            if existing is not None:
+                return
+
+        plaintext = self._settings.bootstrap_admin_key
+        source = "env"
+        key_file = self._settings.data_dir / "admin.key"
+
+        if not plaintext:
+            plaintext = generate_api_key()
+            key_file.write_text(plaintext + "\n", encoding="utf-8")
+            key_file.chmod(0o600)
+            source = "file"
+
+        prefix, secret = split_api_key(plaintext)
+        async with session_scope() as s:
+            s.add(
+                ApiKey(
+                    name="bootstrap-admin",
+                    key_prefix=prefix,
+                    key_hash=hash_secret(secret, self._settings.secret_pepper),
+                    scopes_json=["admin"],
+                )
+            )
+
+        logger.warning("security.bootstrap_admin_created", extra={"source": source})
+        if source == "file":
+            print(
+                "\n" + "=" * 60 + "\n"
+                "NEXUS bootstrap admin key created!\n"
+                f"Saved to: {key_file}\n"
+                "Store this securely. It cannot be recovered.\n"
+                + "=" * 60 + "\n",
+                file=sys.stderr,
+            )
 
     async def stop(self) -> None:
         self._state = EngineState.STOPPING
@@ -59,7 +107,6 @@ async def lifespan(app):
     engine = get_engine_instance()
     await engine.start()
 
-    # Wire services onto app.state
     from nexus.adapters.registry import build_default_registry
     from nexus.core.model_manager import ModelManager
     from nexus.registry.model_registry import ModelRegistry
@@ -78,7 +125,6 @@ async def lifespan(app):
     try:
         yield
     finally:
-        # Best-effort unload of all models on shutdown
         for mid in list(manager.list_active()):
             try:
                 await manager.unload(mid)

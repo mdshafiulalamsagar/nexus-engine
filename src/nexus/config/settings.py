@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     max_request_size_mb: int = 50
     request_timeout_s: int = 60
 
+    # Security
+    secret_pepper: str = "dev-pepper-change-in-production"
+    bootstrap_admin_key: str | None = None
+
     @property
     def resolved_database_url(self) -> str:
         if self.database_url:

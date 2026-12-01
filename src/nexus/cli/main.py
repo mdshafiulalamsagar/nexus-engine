@@ -1,4 +1,6 @@
+'PYEOF'
 import asyncio
+import os
 import platform
 import sys
 from pathlib import Path
@@ -14,17 +16,38 @@ model_app = typer.Typer(help="Model management", no_args_is_help=True)
 app.add_typer(model_app, name="model")
 
 
-# ---------- helpers ----------
+# ── helpers ────────────────────────────────────────────
 
 def _server_url() -> str:
     s = get_settings()
     return f"http://{s.host}:{s.port}"
 
 
-def _run_async(coro):
-    """Run an async function in its own loop with a fresh DB engine."""
-    from nexus.db import session as _s
+def _admin_key() -> str | None:
+    key = os.environ.get("NEXUS_ADMIN_KEY")
+    if key:
+        return key.strip()
+    s = get_settings()
+    key_file = s.data_dir / "admin.key"
+    if key_file.exists():
+        return key_file.read_text(encoding="utf-8").strip()
+    return None
 
+
+def _auth_headers() -> dict[str, str]:
+    key = _admin_key()
+    if key is None:
+        typer.secho(
+            "No admin key found. Set NEXUS_ADMIN_KEY or ensure "
+            f"{get_settings().data_dir / 'admin.key'} exists.",
+            fg=typer.colors.RED,
+        )
+        raise typer.Exit(1)
+    return {"Authorization": f"Bearer {key}"}
+
+
+def _run_async(coro):
+    from nexus.db import session as _s
     _s._engine = None
     _s._session_factory = None
     try:
@@ -43,17 +66,15 @@ def _redact_dsn(dsn: str) -> str:
     return dsn
 
 
-# ---------- top-level commands ----------
+# ── top-level commands ─────────────────────────────────
 
 @app.command()
 def version() -> None:
-    """Print version."""
     typer.echo(__version__)
 
 
 @app.command("system-info")
 def system_info() -> None:
-    """Show platform and settings info."""
     s = get_settings()
     typer.echo(f"nexus version : {__version__}")
     typer.echo(f"python        : {sys.version.split()[0]}")
@@ -67,10 +88,8 @@ def system_info() -> None:
 
 @app.command()
 def doctor() -> None:
-    """Run basic health checks."""
     ok = True
     s = get_settings()
-
     try:
         s.ensure_dirs()
         probe = s.data_dir / ".probe"
@@ -89,6 +108,15 @@ def doctor() -> None:
         typer.secho(f"[FAIL] database: {e}", fg=typer.colors.RED)
         ok = False
 
+    key_file = s.data_dir / "admin.key"
+    if key_file.exists() or os.environ.get("NEXUS_ADMIN_KEY"):
+        typer.secho("[OK] admin key available", fg=typer.colors.GREEN)
+    else:
+        typer.secho(
+            "[--] admin key not found (will be created on first server start)",
+            fg=typer.colors.YELLOW,
+        )
+
     for mod, label in [
         ("onnxruntime", "ONNX Runtime"),
         ("torch", "PyTorch"),
@@ -104,16 +132,15 @@ def doctor() -> None:
         raise typer.Exit(code=1)
 
 
-# ---------- nexus model ... ----------
+# ── nexus model ... ────────────────────────────────────
 
 @model_app.command("register")
 def model_register(
-    artifact: str = typer.Argument(..., help="Path to model artifact"),
-    name: str = typer.Option(..., "--name", "-n", help="Model name"),
+    artifact: str = typer.Argument(...),
+    name: str = typer.Option(..., "--name", "-n"),
     runtime: str = typer.Option("onnx", "--runtime", "-r"),
     version: str = typer.Option("1.0.0", "--version", "-v"),
 ) -> None:
-    """Register a model from a local file."""
     p = Path(artifact).expanduser().resolve()
     if not p.exists():
         typer.secho(f"Artifact not found: {p}", fg=typer.colors.RED)
@@ -130,8 +157,7 @@ def model_register(
         contract = ModelContract(
             name=name, version=version, runtime=runtime, artifact=str(p),
         )
-        reg = ModelRegistry()
-        return await reg.create(contract, p)
+        return await ModelRegistry().create(contract, p)
 
     try:
         row = _run_async(_do())
@@ -147,7 +173,6 @@ def model_register(
 
 @model_app.command("list")
 def model_list() -> None:
-    """List all registered models."""
     async def _do():
         from nexus.db.session import init_db
         from nexus.registry.model_registry import ModelRegistry
@@ -165,7 +190,6 @@ def model_list() -> None:
 
 @model_app.command("inspect")
 def model_inspect(model_id: str = typer.Argument(...)) -> None:
-    """Show model details."""
     async def _do():
         from nexus.db.session import init_db
         from nexus.registry.model_registry import ModelRegistry
@@ -188,7 +212,6 @@ def model_inspect(model_id: str = typer.Argument(...)) -> None:
 
 @model_app.command("remove")
 def model_remove(model_id: str = typer.Argument(...)) -> None:
-    """Remove a model from the registry."""
     async def _do():
         from nexus.db.session import init_db
         from nexus.registry.model_registry import ModelRegistry
@@ -204,24 +227,21 @@ def model_remove(model_id: str = typer.Argument(...)) -> None:
 
 @model_app.command("stop")
 def model_stop(model_id: str = typer.Argument(...)) -> None:
-    """Stop (unload) a model on the running server."""
     _server_call(model_id, "stop")
 
 
 @model_app.command("restart")
 def model_restart(model_id: str = typer.Argument(...)) -> None:
-    """Restart a model on the running server."""
     _server_call(model_id, "restart")
 
 
-# ---------- nexus deploy ----------
+# ── nexus deploy ───────────────────────────────────────
 
 @app.command()
 def deploy(model_id: str = typer.Argument(...)) -> None:
-    """Deploy (load) a model on the running server."""
     url = f"{_server_url()}/api/v1/models/{model_id}/deploy"
     try:
-        resp = httpx.post(url, timeout=30.0)
+        resp = httpx.post(url, headers=_auth_headers(), timeout=30.0)
     except httpx.RequestError as e:
         typer.secho(f"Cannot reach server at {_server_url()}: {e}", fg=typer.colors.RED)
         typer.echo("Start the server first: uvicorn nexus.api.app:app")
@@ -234,12 +254,10 @@ def deploy(model_id: str = typer.Argument(...)) -> None:
         raise typer.Exit(1)
 
 
-# ---------- internal ----------
-
 def _server_call(model_id: str, action: str) -> None:
     url = f"{_server_url()}/api/v1/models/{model_id}/{action}"
     try:
-        resp = httpx.post(url, timeout=30.0)
+        resp = httpx.post(url, headers=_auth_headers(), timeout=30.0)
     except httpx.RequestError as e:
         typer.secho(f"Cannot reach server at {_server_url()}: {e}", fg=typer.colors.RED)
         raise typer.Exit(1)

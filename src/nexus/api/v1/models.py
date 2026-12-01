@@ -1,4 +1,4 @@
-"""Model management + inference endpoints."""
+"""Model management + inference endpoints (auth required)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 from nexus.adapters.registry import AdapterRegistry
@@ -18,6 +18,8 @@ from nexus.common.errors import NotFoundError, ValidationFailed
 from nexus.contracts.model_contract import ModelContract
 from nexus.core.model_manager import ModelManager
 from nexus.registry.model_registry import ModelRegistry
+from nexus.security.audit import audit
+from nexus.security.deps import Principal, require_scope
 
 logger = logging.getLogger(__name__)
 
@@ -65,10 +67,16 @@ def _to_summary(row: Any) -> ModelSummary:
     )
 
 
+def _ip(request: Request) -> str | None:
+    return request.client.host if request.client else None
+
+
 @router.post("", status_code=201, response_model=ModelSummary)
 async def register_model(
     body: RegisterRequest,
+    request: Request,
     registry: ModelRegistry = Depends(get_registry),
+    principal: Principal = Depends(require_scope("models:write")),
 ):
     artifact = Path(body.artifact).expanduser().resolve()
     if not artifact.exists():
@@ -88,12 +96,24 @@ async def register_model(
         artifact=str(artifact),
     )
     row = await registry.create(contract, artifact)
-    logger.info("model.registered", extra={"model_id": row.id, "model_name": row.name})
+    logger.info(
+        "model.registered", extra={"model_id": row.id, "model_name": row.name}
+    )
+    await audit(
+        actor=principal.key_id,
+        action="model.register",
+        target=row.id,
+        result="ok",
+        ip=_ip(request),
+    )
     return _to_summary(row)
 
 
 @router.get("", response_model=list[ModelSummary])
-async def list_models(registry: ModelRegistry = Depends(get_registry)):
+async def list_models(
+    registry: ModelRegistry = Depends(get_registry),
+    principal: Principal = Depends(require_scope("models:read")),
+):
     rows = await registry.list_all()
     return [_to_summary(r) for r in rows]
 
@@ -102,6 +122,7 @@ async def list_models(registry: ModelRegistry = Depends(get_registry)):
 async def get_model(
     model_id: str,
     registry: ModelRegistry = Depends(get_registry),
+    principal: Principal = Depends(require_scope("models:read")),
 ):
     row = await registry.get_by_id(model_id)
     if row is None:
@@ -114,6 +135,7 @@ async def validate_model(
     model_id: str,
     registry: ModelRegistry = Depends(get_registry),
     adapters: AdapterRegistry = Depends(get_adapters),
+    principal: Principal = Depends(require_scope("models:read")),
 ):
     row = await registry.get_by_id(model_id)
     if row is None:
@@ -136,27 +158,54 @@ async def validate_model(
 @router.post("/{model_id}/deploy")
 async def deploy_model(
     model_id: str,
+    request: Request,
     manager: ModelManager = Depends(get_manager),
+    principal: Principal = Depends(require_scope("models:write")),
 ):
     await manager.load(model_id)
+    await audit(
+        actor=principal.key_id,
+        action="model.deploy",
+        target=model_id,
+        result="ok",
+        ip=_ip(request),
+    )
     return {"status": "running", "model_id": model_id}
 
 
 @router.post("/{model_id}/stop")
 async def stop_model(
     model_id: str,
+    request: Request,
     manager: ModelManager = Depends(get_manager),
+    principal: Principal = Depends(require_scope("models:write")),
 ):
     await manager.unload(model_id)
+    await audit(
+        actor=principal.key_id,
+        action="model.stop",
+        target=model_id,
+        result="ok",
+        ip=_ip(request),
+    )
     return {"status": "stopped", "model_id": model_id}
 
 
 @router.post("/{model_id}/restart")
 async def restart_model(
     model_id: str,
+    request: Request,
     manager: ModelManager = Depends(get_manager),
+    principal: Principal = Depends(require_scope("models:write")),
 ):
     await manager.reload(model_id)
+    await audit(
+        actor=principal.key_id,
+        action="model.restart",
+        target=model_id,
+        result="ok",
+        ip=_ip(request),
+    )
     return {"status": "running", "model_id": model_id}
 
 
@@ -164,8 +213,10 @@ async def restart_model(
 async def predict(
     model_id: str,
     body: PredictRequest,
+    request: Request,
     registry: ModelRegistry = Depends(get_registry),
     manager: ModelManager = Depends(get_manager),
+    principal: Principal = Depends(require_scope("predict")),
 ):
     row = await registry.get_by_id(model_id)
     if row is None:
@@ -185,6 +236,13 @@ async def predict(
     outputs = await manager.predict(model_id, np_inputs)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
+    await audit(
+        actor=principal.key_id,
+        action="model.predict",
+        target=model_id,
+        result="ok",
+        ip=_ip(request),
+    )
     return {
         "request_id": f"req_{uuid.uuid4().hex[:16]}",
         "model_id": model_id,
@@ -200,11 +258,20 @@ async def predict(
 @router.delete("/{model_id}")
 async def delete_model(
     model_id: str,
+    request: Request,
     registry: ModelRegistry = Depends(get_registry),
     manager: ModelManager = Depends(get_manager),
+    principal: Principal = Depends(require_scope("models:write")),
 ):
     await manager.unload(model_id)
     ok = await registry.delete(model_id)
     if not ok:
         raise NotFoundError(f"model {model_id} not found")
+    await audit(
+        actor=principal.key_id,
+        action="model.delete",
+        target=model_id,
+        result="ok",
+        ip=_ip(request),
+    )
     return {"deleted": True, "model_id": model_id}

@@ -1,3 +1,5 @@
+"""CLI model command tests."""
+
 from pathlib import Path
 
 import pytest
@@ -73,8 +75,9 @@ def test_deploy_uses_http(monkeypatch):
 
     captured = {}
 
-    def fake_post(url, timeout=None):
+    def fake_post(url, timeout=None, headers=None):
         captured["url"] = url
+        captured["headers"] = headers or {}
 
         class FakeResp:
             status_code = 200
@@ -88,13 +91,15 @@ def test_deploy_uses_http(monkeypatch):
     assert r.exit_code == 0, r.output
     assert "Deployed" in r.output
     assert captured["url"].endswith("/api/v1/models/mdl_test123/deploy")
+    auth = captured["headers"].get("Authorization", "")
+    assert auth.startswith("Bearer nxk_"), f"bad auth header: {auth!r}"
 
 
 def test_deploy_server_unreachable(monkeypatch):
     from nexus.cli import main as cli_main
     import httpx
 
-    def fake_post(url, timeout=None):
+    def fake_post(url, timeout=None, headers=None):
         raise httpx.ConnectError("connection refused")
 
     monkeypatch.setattr(cli_main.httpx, "post", fake_post)

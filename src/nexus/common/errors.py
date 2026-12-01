@@ -16,3 +16,13 @@ class NotFoundError(NexusError):
 class ValidationFailed(NexusError):
     code = "validation_failed"
     http_status = 422
+
+
+class Unauthorized(NexusError):
+    code = "unauthorized"
+    http_status = 401
+
+
+class Forbidden(NexusError):
+    code = "forbidden"
+    http_status = 403

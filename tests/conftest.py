@@ -2,11 +2,15 @@ from pathlib import Path
 
 import pytest
 
+TEST_ADMIN_KEY = "nxk_aabbccdd00112233_" + "aa" * 32
+
 
 @pytest.fixture(autouse=True)
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("NEXUS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("NEXUS_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
+    monkeypatch.setenv("NEXUS_BOOTSTRAP_ADMIN_KEY", TEST_ADMIN_KEY)
+    monkeypatch.setenv("NEXUS_ADMIN_KEY", TEST_ADMIN_KEY)
 
     from nexus.config.settings import get_settings
     get_settings.cache_clear()
