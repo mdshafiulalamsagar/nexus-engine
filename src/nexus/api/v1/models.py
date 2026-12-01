@@ -78,24 +78,41 @@ async def register_model(
     registry: ModelRegistry = Depends(get_registry),
     principal: Principal = Depends(require_scope("models:write")),
 ):
-    artifact = Path(body.artifact).expanduser().resolve()
-    if not artifact.exists():
+    source = Path(body.artifact).expanduser().resolve()
+    if not source.exists():
         raise ValidationFailed(f"artifact not found: {body.artifact}")
-    if not artifact.is_file():
+    if not source.is_file():
         raise ValidationFailed(f"artifact is not a file: {body.artifact}")
-    ext = artifact.suffix.lower().lstrip(".")
+    ext = source.suffix.lower().lstrip(".")
     if ext != body.runtime:
         raise ValidationFailed(
             f"artifact extension '{ext}' does not match runtime '{body.runtime}'"
         )
 
+    # Path traversal protection: copy into managed storage
+    from nexus.config.settings import get_settings
+    import hashlib, shutil
+
+    s = get_settings()
+    s.ensure_dirs()
+    dest_dir = s.models_dir
+    # Deterministic but collision-safe name based on content hash
+    content_hash = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
+    dest = dest_dir / f"{body.name}_{content_hash}.{ext}"
+    dest = dest.resolve()
+    # Defense-in-depth: must be inside models_dir
+    if not str(dest).startswith(str(dest_dir.resolve())):
+        raise ValidationFailed("resolved path escapes managed storage")
+    if not dest.exists():
+        shutil.copy2(source, dest)
+
     contract = ModelContract(
         name=body.name,
         version=body.version,
         runtime=body.runtime,
-        artifact=str(artifact),
+        artifact=str(dest),
     )
-    row = await registry.create(contract, artifact)
+    row = await registry.create(contract, dest)
     logger.info(
         "model.registered", extra={"model_id": row.id, "model_name": row.name}
     )
