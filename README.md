@@ -16,7 +16,7 @@ Universal self-hosted AI model deployment and inference platform.
 | 2C | Auto REST API + CLI commands | ✅ Done |
 | 3A | API key auth, scopes, audit log, bootstrap admin key | ✅ Done |
 | 3B | Request size limit, rate limiting, CORS, path traversal fix | ✅ Done |
-| 3C | Multipart upload, model-level ACL, TLS docs | ⏳ Next |
+| 3C | Multipart upload, model-level ACL, TLS docs | ✅ Done |
 | 4 | Multi-model, versions, Alembic migrations | Planned |
 | 5 | Hardware detection (CPU/GPU/NPU verified) | Planned |
 | 6 | PyTorch + TensorFlow adapters | Planned |
