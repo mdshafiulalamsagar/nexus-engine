@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 import uuid
@@ -9,12 +10,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from nexus.adapters.registry import AdapterRegistry
 from nexus.api.deps import get_adapters, get_manager, get_registry
-from nexus.common.errors import NotFoundError, ValidationFailed
+from nexus.common.errors import Forbidden, NotFoundError, ValidationFailed
+from nexus.config.settings import get_settings
 from nexus.contracts.model_contract import ModelContract
 from nexus.core.model_manager import ModelManager
 from nexus.registry.model_registry import ModelRegistry
@@ -22,15 +24,11 @@ from nexus.security.audit import audit
 from nexus.security.deps import Principal, require_scope
 
 logger = logging.getLogger(__name__)
-
 router = APIRouter(prefix="/models", tags=["models"])
 
 _DTYPE_MAP = {
-    "float32": np.float32,
-    "float64": np.float64,
-    "int64": np.int64,
-    "int32": np.int32,
-    "uint8": np.uint8,
+    "float32": np.float32, "float64": np.float64,
+    "int64": np.int64, "int32": np.int32, "uint8": np.uint8,
 }
 
 
@@ -57,10 +55,7 @@ class PredictRequest(BaseModel):
 
 def _to_summary(row: Any) -> ModelSummary:
     return ModelSummary(
-        id=row.id,
-        name=row.name,
-        version=row.version,
-        runtime=row.runtime,
+        id=row.id, name=row.name, version=row.version, runtime=row.runtime,
         status=row.status,
         loaded_at=row.loaded_at.isoformat() if row.loaded_at else None,
         created_at=row.created_at.isoformat() if row.created_at else None,
@@ -71,6 +66,26 @@ def _ip(request: Request) -> str | None:
     return request.client.host if request.client else None
 
 
+def _store_to_managed(name: str, ext: str, content: bytes) -> Path:
+    """Hash-named copy into managed storage with path-escape protection."""
+    s = get_settings()
+    s.ensure_dirs()
+    dest_dir = s.models_dir.resolve()
+    content_hash = hashlib.sha256(content).hexdigest()[:16]
+    dest = (dest_dir / f"{name}_{content_hash}.{ext}").resolve()
+    if not str(dest).startswith(str(dest_dir)):
+        raise ValidationFailed("resolved path escapes managed storage")
+    if not dest.exists():
+        dest.write_bytes(content)
+    return dest
+
+
+def _check_model_acl(principal: Principal, model_id: str) -> None:
+    if not principal.can_access_model(model_id):
+        raise Forbidden(f"access to model {model_id} denied")
+
+
+# ── Register (path-based, copies into managed storage)
 @router.post("", status_code=201, response_model=ModelSummary)
 async def register_model(
     body: RegisterRequest,
@@ -89,49 +104,61 @@ async def register_model(
             f"artifact extension '{ext}' does not match runtime '{body.runtime}'"
         )
 
-    # Path traversal protection: copy into managed storage
-    from nexus.config.settings import get_settings
-    import hashlib, shutil
-
-    s = get_settings()
-    s.ensure_dirs()
-    dest_dir = s.models_dir
-    # Deterministic but collision-safe name based on content hash
-    content_hash = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
-    dest = dest_dir / f"{body.name}_{content_hash}.{ext}"
-    dest = dest.resolve()
-    # Defense-in-depth: must be inside models_dir
-    if not str(dest).startswith(str(dest_dir.resolve())):
-        raise ValidationFailed("resolved path escapes managed storage")
-    if not dest.exists():
-        shutil.copy2(source, dest)
+    dest = _store_to_managed(body.name, ext, source.read_bytes())
 
     contract = ModelContract(
-        name=body.name,
-        version=body.version,
-        runtime=body.runtime,
+        name=body.name, version=body.version, runtime=body.runtime,
         artifact=str(dest),
     )
     row = await registry.create(contract, dest)
-    logger.info(
-        "model.registered", extra={"model_id": row.id, "model_name": row.name}
-    )
-    await audit(
-        actor=principal.key_id,
-        action="model.register",
-        target=row.id,
-        result="ok",
-        ip=_ip(request),
-    )
+    logger.info("model.registered", extra={"model_id": row.id, "model_name": row.name})
+    await audit(actor=principal.key_id, action="model.register",
+                target=row.id, result="ok", ip=_ip(request))
     return _to_summary(row)
 
 
+# ── Upload (multipart file)
+@router.post("/upload", status_code=201, response_model=ModelSummary)
+async def upload_model(
+    request: Request,
+    file: UploadFile = File(...),
+    name: str = Form(...),
+    runtime: Literal["onnx", "pytorch", "tensorflow"] = Form("onnx"),
+    version: str = Form("1.0.0"),
+    registry: ModelRegistry = Depends(get_registry),
+    principal: Principal = Depends(require_scope("models:write")),
+):
+    filename = file.filename or ""
+    ext = Path(filename).suffix.lower().lstrip(".")
+    if ext != runtime:
+        raise ValidationFailed(
+            f"uploaded file extension '{ext}' doesn't match runtime '{runtime}'"
+        )
+
+    content = await file.read()
+    if not content:
+        raise ValidationFailed("uploaded file is empty")
+
+    dest = _store_to_managed(name, ext, content)
+    contract = ModelContract(
+        name=name, version=version, runtime=runtime, artifact=str(dest),
+    )
+    row = await registry.create(contract, dest)
+    logger.info("model.uploaded", extra={"model_id": row.id, "model_name": row.name})
+    await audit(actor=principal.key_id, action="model.upload",
+                target=row.id, result="ok", ip=_ip(request))
+    return _to_summary(row)
+
+
+# ── List (filtered by ACL)
 @router.get("", response_model=list[ModelSummary])
 async def list_models(
     registry: ModelRegistry = Depends(get_registry),
     principal: Principal = Depends(require_scope("models:read")),
 ):
     rows = await registry.list_all()
+    if principal.allowed_models is not None:
+        rows = [r for r in rows if r.id in principal.allowed_models]
     return [_to_summary(r) for r in rows]
 
 
@@ -144,6 +171,7 @@ async def get_model(
     row = await registry.get_by_id(model_id)
     if row is None:
         raise NotFoundError(f"model {model_id} not found")
+    _check_model_acl(principal, model_id)
     return _to_summary(row)
 
 
@@ -157,80 +185,61 @@ async def validate_model(
     row = await registry.get_by_id(model_id)
     if row is None:
         raise NotFoundError(f"model {model_id} not found")
+    _check_model_acl(principal, model_id)
     contract = registry.to_contract(row)
     adapter = adapters.get(contract.runtime)
     if adapter is None:
-        raise ValidationFailed(f"no adapter registered for runtime '{contract.runtime}'")
+        raise ValidationFailed(f"no adapter for runtime '{contract.runtime}'")
     report = await adapter.validate(Path(row.artifact_path), contract)
     return {
-        "ok": report.ok,
-        "format": report.detected_format,
-        "inputs": report.detected_inputs,
-        "outputs": report.detected_outputs,
-        "warnings": report.warnings,
-        "errors": report.errors,
+        "ok": report.ok, "format": report.detected_format,
+        "inputs": report.detected_inputs, "outputs": report.detected_outputs,
+        "warnings": report.warnings, "errors": report.errors,
     }
 
 
 @router.post("/{model_id}/deploy")
 async def deploy_model(
-    model_id: str,
-    request: Request,
+    model_id: str, request: Request,
     manager: ModelManager = Depends(get_manager),
     principal: Principal = Depends(require_scope("models:write")),
 ):
+    _check_model_acl(principal, model_id)
     await manager.load(model_id)
-    await audit(
-        actor=principal.key_id,
-        action="model.deploy",
-        target=model_id,
-        result="ok",
-        ip=_ip(request),
-    )
+    await audit(actor=principal.key_id, action="model.deploy",
+                target=model_id, result="ok", ip=_ip(request))
     return {"status": "running", "model_id": model_id}
 
 
 @router.post("/{model_id}/stop")
 async def stop_model(
-    model_id: str,
-    request: Request,
+    model_id: str, request: Request,
     manager: ModelManager = Depends(get_manager),
     principal: Principal = Depends(require_scope("models:write")),
 ):
+    _check_model_acl(principal, model_id)
     await manager.unload(model_id)
-    await audit(
-        actor=principal.key_id,
-        action="model.stop",
-        target=model_id,
-        result="ok",
-        ip=_ip(request),
-    )
+    await audit(actor=principal.key_id, action="model.stop",
+                target=model_id, result="ok", ip=_ip(request))
     return {"status": "stopped", "model_id": model_id}
 
 
 @router.post("/{model_id}/restart")
 async def restart_model(
-    model_id: str,
-    request: Request,
+    model_id: str, request: Request,
     manager: ModelManager = Depends(get_manager),
     principal: Principal = Depends(require_scope("models:write")),
 ):
+    _check_model_acl(principal, model_id)
     await manager.reload(model_id)
-    await audit(
-        actor=principal.key_id,
-        action="model.restart",
-        target=model_id,
-        result="ok",
-        ip=_ip(request),
-    )
+    await audit(actor=principal.key_id, action="model.restart",
+                target=model_id, result="ok", ip=_ip(request))
     return {"status": "running", "model_id": model_id}
 
 
 @router.post("/{model_id}/predict")
 async def predict(
-    model_id: str,
-    body: PredictRequest,
-    request: Request,
+    model_id: str, body: PredictRequest, request: Request,
     registry: ModelRegistry = Depends(get_registry),
     manager: ModelManager = Depends(get_manager),
     principal: Principal = Depends(require_scope("predict")),
@@ -238,32 +247,27 @@ async def predict(
     row = await registry.get_by_id(model_id)
     if row is None:
         raise NotFoundError(f"model {model_id} not found")
+    _check_model_acl(principal, model_id)
     contract = registry.to_contract(row)
 
     np_inputs: dict[str, np.ndarray] = {}
-    for name, data in body.inputs.items():
-        spec = next((s for s in contract.inputs if s.name == name), None)
+    for iname, data in body.inputs.items():
+        spec = next((s for s in contract.inputs if s.name == iname), None)
         dtype_str = spec.dtype if spec else "float32"
         try:
-            np_inputs[name] = np.asarray(data, dtype=_DTYPE_MAP[dtype_str])
+            np_inputs[iname] = np.asarray(data, dtype=_DTYPE_MAP[dtype_str])
         except Exception as e:
-            raise ValidationFailed(f"invalid input '{name}': {e}") from e
+            raise ValidationFailed(f"invalid input '{iname}': {e}") from e
 
     t0 = time.perf_counter()
     outputs = await manager.predict(model_id, np_inputs)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    await audit(
-        actor=principal.key_id,
-        action="model.predict",
-        target=model_id,
-        result="ok",
-        ip=_ip(request),
-    )
+    await audit(actor=principal.key_id, action="model.predict",
+                target=model_id, result="ok", ip=_ip(request))
     return {
         "request_id": f"req_{uuid.uuid4().hex[:16]}",
-        "model_id": model_id,
-        "status": "success",
+        "model_id": model_id, "status": "success",
         "output": {k: v.tolist() for k, v in outputs.items()},
         "metadata": {
             "inference_time_ms": round(elapsed_ms, 2),
@@ -274,21 +278,19 @@ async def predict(
 
 @router.delete("/{model_id}")
 async def delete_model(
-    model_id: str,
-    request: Request,
+    model_id: str, request: Request,
     registry: ModelRegistry = Depends(get_registry),
     manager: ModelManager = Depends(get_manager),
     principal: Principal = Depends(require_scope("models:write")),
 ):
+    row = await registry.get_by_id(model_id)
+    if row is None:
+        raise NotFoundError(f"model {model_id} not found")
+    _check_model_acl(principal, model_id)
     await manager.unload(model_id)
     ok = await registry.delete(model_id)
     if not ok:
         raise NotFoundError(f"model {model_id} not found")
-    await audit(
-        actor=principal.key_id,
-        action="model.delete",
-        target=model_id,
-        result="ok",
-        ip=_ip(request),
-    )
+    await audit(actor=principal.key_id, action="model.delete",
+                target=model_id, result="ok", ip=_ip(request))
     return {"deleted": True, "model_id": model_id}

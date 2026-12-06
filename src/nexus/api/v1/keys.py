@@ -24,6 +24,7 @@ _VALID_SCOPES = {"admin", "models:read", "models:write", "predict"}
 class CreateKeyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     scopes: list[str] = Field(default_factory=lambda: ["models:read", "predict"])
+    allowed_models: list[str] | None = None  # None = all models
 
 
 class KeyInfo(BaseModel):
@@ -31,6 +32,7 @@ class KeyInfo(BaseModel):
     name: str
     key_prefix: str
     scopes: list[str]
+    allowed_models: list[str] | None = None
     created_at: str | None = None
     revoked_at: str | None = None
 
@@ -45,6 +47,7 @@ def _to_info(row: ApiKey) -> KeyInfo:
         name=row.name,
         key_prefix=row.key_prefix,
         scopes=list(row.scopes_json or []),
+        allowed_models=list(row.allowed_models_json) if row.allowed_models_json is not None else None,
         created_at=row.created_at.isoformat() if row.created_at else None,
         revoked_at=row.revoked_at.isoformat() if row.revoked_at else None,
     )
@@ -66,6 +69,7 @@ async def create_key(
         key_prefix=prefix,
         key_hash=hash_secret(secret, get_settings().secret_pepper),
         scopes_json=body.scopes,
+        allowed_models_json=body.allowed_models,
     )
     async with session_scope() as s:
         s.add(row)
