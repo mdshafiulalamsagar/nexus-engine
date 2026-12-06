@@ -15,7 +15,9 @@ from pydantic import BaseModel, Field
 
 from nexus.adapters.registry import AdapterRegistry
 from nexus.api.deps import get_adapters, get_manager, get_registry
-from nexus.common.errors import Forbidden, NotFoundError, ValidationFailed
+from sqlalchemy.exc import IntegrityError
+
+from nexus.common.errors import Conflict, Forbidden, NotFoundError, ValidationFailed
 from nexus.config.settings import get_settings
 from nexus.contracts.model_contract import ModelContract
 from nexus.core.model_manager import ModelManager
@@ -45,6 +47,7 @@ class ModelSummary(BaseModel):
     version: str
     runtime: str
     status: str
+    is_default: bool = False
     loaded_at: str | None = None
     created_at: str | None = None
 
@@ -57,6 +60,7 @@ def _to_summary(row: Any) -> ModelSummary:
     return ModelSummary(
         id=row.id, name=row.name, version=row.version, runtime=row.runtime,
         status=row.status,
+        is_default=bool(row.is_default) if hasattr(row, "is_default") else False,
         loaded_at=row.loaded_at.isoformat() if row.loaded_at else None,
         created_at=row.created_at.isoformat() if row.created_at else None,
     )
@@ -110,7 +114,10 @@ async def register_model(
         name=body.name, version=body.version, runtime=body.runtime,
         artifact=str(dest),
     )
-    row = await registry.create(contract, dest)
+    try:
+        row = await registry.create(contract, dest)
+    except IntegrityError:
+        raise Conflict(f"model '{body.name}' version '{body.version}' already exists")
     logger.info("model.registered", extra={"model_id": row.id, "model_name": row.name})
     await audit(actor=principal.key_id, action="model.register",
                 target=row.id, result="ok", ip=_ip(request))
@@ -143,7 +150,10 @@ async def upload_model(
     contract = ModelContract(
         name=name, version=version, runtime=runtime, artifact=str(dest),
     )
-    row = await registry.create(contract, dest)
+    try:
+        row = await registry.create(contract, dest)
+    except IntegrityError:
+        raise Conflict(f"model '{name}' version '{version}' already exists")
     logger.info("model.uploaded", extra={"model_id": row.id, "model_name": row.name})
     await audit(actor=principal.key_id, action="model.upload",
                 target=row.id, result="ok", ip=_ip(request))
@@ -162,6 +172,55 @@ async def list_models(
     return [_to_summary(r) for r in rows]
 
 
+# ── Version-aware lookups (before /{model_id} for route precedence)
+@router.get("/by-name/{name}", response_model=list[ModelSummary])
+async def list_by_name(
+    name: str,
+    registry: ModelRegistry = Depends(get_registry),
+    principal: Principal = Depends(require_scope("models:read")),
+):
+    """All versions for a given model name, newest first."""
+    rows = await registry.list_versions(name)
+    if principal.allowed_models is not None:
+        rows = [r for r in rows if r.id in principal.allowed_models]
+    return [_to_summary(r) for r in rows]
+
+
+@router.get("/by-name/{name}/default", response_model=ModelSummary)
+async def get_default_by_name(
+    name: str,
+    registry: ModelRegistry = Depends(get_registry),
+    principal: Principal = Depends(require_scope("models:read")),
+):
+    """Return the default version for a name (the version used by name-based lookups)."""
+    row = await registry.get_default_version(name)
+    if row is None:
+        raise NotFoundError(f"no model named '{name}'")
+    _check_model_acl(principal, row.id)
+    return _to_summary(row)
+
+
+@router.post("/{model_id}/promote")
+async def promote_model(
+    model_id: str,
+    request: Request,
+    registry: ModelRegistry = Depends(get_registry),
+    principal: Principal = Depends(require_scope("models:write")),
+):
+    """Promote this model version to be the default for its name."""
+    row = await registry.get_by_id(model_id)
+    if row is None:
+        raise NotFoundError(f"model {model_id} not found")
+    _check_model_acl(principal, model_id)
+    ok = await registry.set_default(model_id)
+    if not ok:
+        raise NotFoundError(f"model {model_id} not found")
+    await audit(actor=principal.key_id, action="model.promote",
+                target=model_id, result="ok", ip=_ip(request))
+    return {"promoted": True, "model_id": model_id, "is_default": True}
+
+
+# ── Single-model lookups
 @router.get("/{model_id}", response_model=ModelSummary)
 async def get_model(
     model_id: str,

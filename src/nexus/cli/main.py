@@ -238,6 +238,41 @@ def model_restart(model_id: str = typer.Argument(...)) -> None:
     _server_call(model_id, "restart")
 
 
+@model_app.command("versions")
+def model_versions(name: str = typer.Argument(...)) -> None:
+    """List all versions of a model name (newest first)."""
+    async def _do():
+        from nexus.db.session import init_db
+        from nexus.registry.model_registry import ModelRegistry
+        await init_db()
+        return await ModelRegistry().list_versions(name)
+
+    rows = _run_async(_do())
+    if not rows:
+        typer.echo(f"No versions found for '{name}'.")
+        return
+    typer.echo(f"{'ID':<24} {'VERSION':<10} {'STATUS':<12} {'DEFAULT':<8}")
+    for r in rows:
+        marker = "yes" if r.is_default else ""
+        typer.echo(f"{r.id:<24} {r.version:<10} {r.status:<12} {marker:<8}")
+
+
+@model_app.command("promote")
+def model_promote(model_id: str = typer.Argument(...)) -> None:
+    """Set this model version as the default for its name (HTTP)."""
+    url = f"{_server_url()}/api/v1/models/{model_id}/promote"
+    try:
+        resp = httpx.post(url, headers=_auth_headers(), timeout=30.0)
+    except httpx.RequestError as e:
+        typer.secho(f"Cannot reach server at {_server_url()}: {e}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    if resp.status_code == 200:
+        typer.secho(f"Promoted to default: {model_id}", fg=typer.colors.GREEN)
+    else:
+        typer.secho(f"Promote failed ({resp.status_code}): {resp.text}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+
 # ── nexus deploy ───────────────────────────────────────
 
 @app.command()

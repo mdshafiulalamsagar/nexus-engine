@@ -38,7 +38,10 @@ async def test_upgrade_creates_tables_and_version():
     # Verify tables + alembic_version
     async with get_engine().connect() as conn:
         v = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar()
-        assert v == "0001_initial"
+        from alembic.script import ScriptDirectory
+        from nexus.db.migrations import _alembic_config
+        expected_head = ScriptDirectory.from_config(_alembic_config()).get_current_head()
+        assert v == expected_head
 
         for table in ("models", "audit_logs", "api_keys"):
             await conn.execute(text(f"SELECT 1 FROM {table} LIMIT 1"))

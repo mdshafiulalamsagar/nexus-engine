@@ -24,6 +24,14 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     yield
 
+    # Dispose engine to prevent "Event loop is closed" warnings
+    import asyncio as _asyncio
+    if session._engine is not None:
+        try:
+            _asyncio.run(session._engine.dispose())
+        except Exception:
+            pass
+
     get_settings.cache_clear()
     session._engine = None
     session._session_factory = None

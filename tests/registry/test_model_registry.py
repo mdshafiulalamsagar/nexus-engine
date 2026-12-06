@@ -12,8 +12,7 @@ def registry() -> ModelRegistry:
     return ModelRegistry()
 
 
-def _contract(name: str = "m1") -> ModelContract:
-    return ModelContract(name=name, runtime="onnx", artifact="/tmp/x.onnx")
+
 
 
 async def test_create_and_get(registry: ModelRegistry):
@@ -64,10 +63,22 @@ async def test_delete(registry: ModelRegistry):
     assert not await registry.delete(row.id)
 
 
-async def test_duplicate_name_fails(registry: ModelRegistry):
+async def test_duplicate_name_version_fails(registry: ModelRegistry):
+    # Same name, SAME version -> IntegrityError (composite unique)
     await registry.create(_contract("dup"), Path("/tmp/a.onnx"))
     with pytest.raises(IntegrityError):
         await registry.create(_contract("dup"), Path("/tmp/b.onnx"))
+
+
+async def test_same_name_different_version_ok(registry: ModelRegistry):
+    # Same name, DIFFERENT version -> allowed (versioning)
+    await registry.create(_contract("multi"), Path("/tmp/a.onnx"))
+    v2 = await registry.create(_contract("multi", version="2.0.0"), Path("/tmp/b.onnx"))
+    assert v2.is_default is False  # first one is default
+
+
+def _contract(name: str = "m1", version: str = "1.0.0"):
+    return ModelContract(name=name, version=version, runtime="onnx", artifact="/tmp/x.onnx")
 
 
 async def test_to_contract_roundtrip(registry: ModelRegistry):
