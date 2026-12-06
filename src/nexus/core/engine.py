@@ -35,9 +35,37 @@ class NexusEngine:
         self._settings.ensure_dirs()
         logger.info("engine.starting", extra={"profile": self._settings.profile})
         await init_db()
+        await self._check_schema_status()
         await self._bootstrap_admin_key()
         self._state = EngineState.READY
         logger.info("engine.ready")
+
+    async def _check_schema_status(self) -> None:
+        """Warn if DB is out of sync with alembic migrations. Best-effort."""
+        try:
+            from nexus.db.migrations import check_db_status
+            status = await check_db_status()
+        except Exception:
+            logger.debug("schema_status_check_failed")
+            return
+
+        head = status.get("head")
+        current = status.get("alembic_version")
+        has_tables = status.get("has_tables")
+
+        if current is None and has_tables:
+            logger.warning(
+                "schema.not_stamped",
+                extra={"head": head, "hint": "run 'nexus db stamp head'"},
+            )
+        elif current is None and not has_tables:
+            # Fresh DB — no warning; create_all just made tables
+            pass
+        elif head and current != head:
+            logger.warning(
+                "schema.out_of_date",
+                extra={"current": current, "head": head, "hint": "run 'nexus db upgrade'"},
+            )
 
     async def _bootstrap_admin_key(self) -> None:
         from nexus.db.models.api_key import ApiKey

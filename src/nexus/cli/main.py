@@ -15,6 +15,9 @@ app = typer.Typer(help="NEXUS Engine CLI", no_args_is_help=True)
 model_app = typer.Typer(help="Model management", no_args_is_help=True)
 app.add_typer(model_app, name="model")
 
+db_app = typer.Typer(help="Database migrations", no_args_is_help=True)
+app.add_typer(db_app, name="db")
+
 
 # ── helpers ────────────────────────────────────────────
 
@@ -266,3 +269,60 @@ def _server_call(model_id: str, action: str) -> None:
     else:
         typer.secho(f"{action} failed ({resp.status_code}): {resp.text}", fg=typer.colors.RED)
         raise typer.Exit(1)
+
+# ── nexus db ... ───────────────────────────────────────
+
+@db_app.command("upgrade")
+def db_upgrade(
+    revision: str = typer.Argument("head", help="Target revision"),
+) -> None:
+    """Apply pending migrations up to <revision> (default: head)."""
+    from nexus.db.migrations import upgrade_sync
+    try:
+        upgrade_sync(revision)
+        typer.secho(f"DB upgraded to {revision}", fg=typer.colors.GREEN)
+    except Exception as e:
+        typer.secho(f"Upgrade failed: {e}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+
+@db_app.command("revision")
+def db_revision(
+    message: str = typer.Option(..., "--message", "-m"),
+) -> None:
+    """Autogenerate a new migration from current model definitions."""
+    from nexus.db.migrations import revision_sync
+    try:
+        revision_sync(message)
+        typer.secho("Migration created — inspect alembic/versions/", fg=typer.colors.GREEN)
+    except Exception as e:
+        typer.secho(f"Revision failed: {e}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+
+@db_app.command("stamp")
+def db_stamp(
+    revision: str = typer.Argument("head"),
+) -> None:
+    """Mark DB as at <revision> without running migrations (for existing DBs)."""
+    from nexus.db.migrations import stamp_sync
+    try:
+        stamp_sync(revision)
+        typer.secho(f"DB stamped at {revision}", fg=typer.colors.GREEN)
+    except Exception as e:
+        typer.secho(f"Stamp failed: {e}", fg=typer.colors.RED)
+        raise typer.Exit(1)
+
+
+@db_app.command("current")
+def db_current() -> None:
+    """Show current DB revision."""
+    from nexus.db.migrations import current_sync
+    current_sync()
+
+
+@db_app.command("history")
+def db_history() -> None:
+    """Show migration history."""
+    from nexus.db.migrations import history_sync
+    history_sync()
